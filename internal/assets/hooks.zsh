@@ -25,7 +25,7 @@ recall_redact() {
         -e 's/((Bearer|bearer) )[^[:space:]]*/\1<redacted>/g'
 }
 
-preexec() {
+recall_preexec() {
     if recall_should_drop "$1"; then
         RECALL_CMD=""
         return
@@ -39,7 +39,7 @@ preexec() {
     RECALL_CWD="$PWD"
 }
 
-precmd() {
+recall_precmd() {
     local exit_code=$?
     # Ignore if no command was executed
     [[ -z "$RECALL_CMD" ]] && return
@@ -66,3 +66,7 @@ precmd() {
 
     RECALL_CMD=""
 }
+
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec recall_preexec
+add-zsh-hook precmd recall_precmd

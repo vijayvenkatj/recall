@@ -26,17 +26,23 @@ type Event struct {
 
 func (app *App) Sync(ctx context.Context) error {
 
-	offset, err := app.getLastOffset(ctx)
-	if err != nil {
+	var count int
+	err := app.Store.InTx(ctx, func(store *repository.Store) error {
+		offset, err := getLastOffset(ctx, store)
+		if err != nil {
+			return err
+		}
+		next, n, err := readLogs(ctx, app.Config.LogPath, offset, store)
+		if err != nil {
+			return err
+		}
+		count = n
+		if next == offset {
+			return nil
+		}
+		_, err = store.Metadata.Set(ctx, "last_offset", strconv.FormatInt(next, 10))
 		return err
-	}
-
-	newOffset, count, err := app.readLogs(ctx, offset)
-	if err != nil {
-		return err
-	}
-
-	_, err = app.Store.Metadata.Set(ctx, "last_offset", strconv.FormatInt(newOffset, 10))
+	})
 	if err != nil {
 		return err
 	}
@@ -48,15 +54,23 @@ func (app *App) Sync(ctx context.Context) error {
 	return nil
 }
 
-func (app *App) readLogs(ctx context.Context, offset int64) (int64, int, error) {
-	file, err := os.Open(app.Config.LogPath)
+func readLogs(ctx context.Context, path string, offset int64, store *repository.Store) (int64, int, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, 0, nil
 		}
-		return 0, 0, err
+		return offset, 0, err
 	}
 	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return offset, 0, err
+	}
+	if info.Size() < offset {
+		offset = 0
+	}
 
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return offset, 0, err
@@ -68,39 +82,38 @@ func (app *App) readLogs(ctx context.Context, offset int64) (int64, int, error) 
 
 	for {
 		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			currentOffset += int64(len(line))
-		}
 
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return offset, 0, err
+			return currentOffset, count, err
 		}
 
 		event, err := parseEvent(line)
 		if err != nil {
+			currentOffset += int64(len(line))
 			continue
 		}
 
-		if err := app.processEvent(ctx, event); err != nil {
-			return offset, 0, err
+		if err := processEvent(ctx, event, store); err != nil {
+			return currentOffset, count, err
 		}
+		currentOffset += int64(len(line))
 		count++
 	}
 
 	return currentOffset, count, nil
 }
 
-func (app *App) processEvent(ctx context.Context, event Event) error {
-	session, err := sessionForEvent(ctx, event, app.Store.Sessions)
+func processEvent(ctx context.Context, event Event, store *repository.Store) error {
+	session, err := sessionForEvent(ctx, event, store.Sessions)
 	if err != nil {
 		return err
 	}
 
 	exitCode := int64(event.ExitCode)
-	_, err = app.Store.Commands.Append(ctx, repository.CreateCommandParams{
+	_, err = store.Commands.Create(ctx, repository.CreateCommandParams{
 		ID:        uuid.NewString(),
 		SessionID: session.ID,
 
@@ -116,7 +129,8 @@ func (app *App) processEvent(ctx context.Context, event Event) error {
 		return err
 	}
 
-	return nil
+	_, err = store.Sessions.TouchForCommand(ctx, session.ID, event.Timestamp, time.Now().UnixMilli())
+	return err
 }
 
 func parseEvent(logline string) (Event, error) {
@@ -194,8 +208,8 @@ func sessionForEvent(ctx context.Context, event Event, sessionRepo *repository.S
 	return latestSession, nil
 }
 
-func (app *App) getLastOffset(ctx context.Context) (int64, error) {
-	meta, err := app.Store.Metadata.Get(ctx, "last_offset")
+func getLastOffset(ctx context.Context, store *repository.Store) (int64, error) {
+	meta, err := store.Metadata.Get(ctx, "last_offset")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
