@@ -35,9 +35,25 @@ func (p *OllamaProvider) Name() string {
 }
 
 func (p *OllamaProvider) GenerateSummary(ctx context.Context, repo string, commands []string, problem string, fix string) (SummaryResult, error) {
-	url := fmt.Sprintf("%s/api/generate", p.endpoint)
+	var result SummaryResult
+	err := p.generateJSON(ctx, BuildSummaryPrompt(repo, commands, problem, fix), &result)
+	return result, err
+}
 
-	prompt := BuildSummaryPrompt(repo, commands, problem, fix)
+func (p *OllamaProvider) DescribeCommands(ctx context.Context, commands []string) ([]string, error) {
+	return describeCommands(ctx, commands, p.generateJSON)
+}
+
+func (p *OllamaProvider) SearchTerms(ctx context.Context, question string) ([]string, error) {
+	var result struct {
+		Terms []string `json:"terms"`
+	}
+	err := p.generateJSON(ctx, searchPrompt(question), &result)
+	return result.Terms, err
+}
+
+func (p *OllamaProvider) generateJSON(ctx context.Context, prompt string, result any) error {
+	url := fmt.Sprintf("%s/api/generate", p.endpoint)
 
 	payload := map[string]interface{}{
 		"model":  p.model,
@@ -48,38 +64,38 @@ func (p *OllamaProvider) GenerateSummary(ctx context.Context, repo string, comma
 
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return SummaryResult{}, err
+		return err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(payloadBytes))
 	if err != nil {
-		return SummaryResult{}, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return SummaryResult{}, err
+		return err
 	}
 	defer resp.Body.Close()
+	bodyReader := io.LimitReader(resp.Body, maxResponseBytes)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return SummaryResult{}, fmt.Errorf("Ollama API error (status %d): %s", resp.StatusCode, string(body))
+		body, _ := io.ReadAll(bodyReader)
+		return fmt.Errorf("Ollama API error (status %d): %s", resp.StatusCode, string(body))
 	}
 
 	var response struct {
 		Response string `json:"response"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return SummaryResult{}, err
+	if err := json.NewDecoder(bodyReader).Decode(&response); err != nil {
+		return err
 	}
 
-	var result SummaryResult
-	if err := json.Unmarshal([]byte(response.Response), &result); err != nil {
-		return SummaryResult{}, fmt.Errorf("failed to parse summary JSON from Ollama: %w", err)
+	if err := json.Unmarshal([]byte(response.Response), result); err != nil {
+		return fmt.Errorf("failed to parse JSON from Ollama: %w", err)
 	}
 
-	return result, nil
+	return nil
 }

@@ -13,6 +13,8 @@ type SummaryResult struct {
 
 type Provider interface {
 	Name() string
+	DescribeCommands(context.Context, []string) ([]string, error)
+	SearchTerms(context.Context, string) ([]string, error)
 	GenerateSummary(ctx context.Context, repo string, commands []string, problem string, fix string) (SummaryResult, error)
 }
 
@@ -34,4 +36,8 @@ func BuildSummaryPrompt(repo string, commands []string, problem string, fix stri
 	sb.WriteString("  \"summary\": \"string\"\n")
 	sb.WriteString("}\n")
 	return sb.String()
+}
+
+func searchPrompt(question string) string {
+	return fmt.Sprintf("Translate this search question into at most eight distinctive terms likely to occur in a developer’s shell command or troubleshooting notes. Include relevant executable names and subcommands. Return a JSON object with a terms array of strings. Question: %q", question)
 }

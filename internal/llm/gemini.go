@@ -29,13 +29,29 @@ func (p *GeminiProvider) Name() string {
 }
 
 func (p *GeminiProvider) GenerateSummary(ctx context.Context, repo string, commands []string, problem string, fix string) (SummaryResult, error) {
+	var result SummaryResult
+	err := p.generateJSON(ctx, BuildSummaryPrompt(repo, commands, problem, fix), &result)
+	return result, err
+}
+
+func (p *GeminiProvider) DescribeCommands(ctx context.Context, commands []string) ([]string, error) {
+	return describeCommands(ctx, commands, p.generateJSON)
+}
+
+func (p *GeminiProvider) SearchTerms(ctx context.Context, question string) ([]string, error) {
+	var result struct {
+		Terms []string `json:"terms"`
+	}
+	err := p.generateJSON(ctx, searchPrompt(question), &result)
+	return result.Terms, err
+}
+
+func (p *GeminiProvider) generateJSON(ctx context.Context, prompt string, result any) error {
 	if p.apiKey == "" {
-		return SummaryResult{}, fmt.Errorf("Gemini API key is not configured")
+		return fmt.Errorf("Gemini API key is not configured")
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", p.model, p.apiKey)
-
-	prompt := BuildSummaryPrompt(repo, commands, problem, fix)
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", p.model)
 
 	payload := map[string]interface{}{
 		"contents": []interface{}{
@@ -49,37 +65,42 @@ func (p *GeminiProvider) GenerateSummary(ctx context.Context, repo string, comma
 		},
 		"generationConfig": map[string]interface{}{
 			"responseMimeType": "application/json",
-			"responseSchema": map[string]interface{}{
-				"type": "OBJECT",
-				"properties": map[string]interface{}{
-					"title":   map[string]interface{}{"type": "STRING"},
-					"summary": map[string]interface{}{"type": "STRING"},
-				},
-				"required": []string{"title", "summary"},
-			},
 		},
+	}
+
+	if _, ok := result.(*SummaryResult); ok {
+		payload["generationConfig"].(map[string]interface{})["responseSchema"] = map[string]interface{}{
+			"type": "OBJECT",
+			"properties": map[string]interface{}{
+				"title":   map[string]interface{}{"type": "STRING"},
+				"summary": map[string]interface{}{"type": "STRING"},
+			},
+			"required": []string{"title", "summary"},
+		}
 	}
 
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return SummaryResult{}, err
+		return err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(payloadBytes))
 	if err != nil {
-		return SummaryResult{}, err
+		return err
 	}
+	req.Header.Set("x-goog-api-key", p.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return SummaryResult{}, err
+		return err
 	}
 	defer resp.Body.Close()
+	bodyReader := io.LimitReader(resp.Body, maxResponseBytes)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return SummaryResult{}, fmt.Errorf("Gemini API error (status %d): %s", resp.StatusCode, string(body))
+		body, _ := io.ReadAll(bodyReader)
+		return fmt.Errorf("Gemini API error (status %d): %s", resp.StatusCode, string(body))
 	}
 
 	var response struct {
@@ -92,18 +113,17 @@ func (p *GeminiProvider) GenerateSummary(ctx context.Context, repo string, comma
 		} `json:"candidates"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return SummaryResult{}, err
+	if err := json.NewDecoder(bodyReader).Decode(&response); err != nil {
+		return err
 	}
 
 	if len(response.Candidates) == 0 || len(response.Candidates[0].Content.Parts) == 0 {
-		return SummaryResult{}, fmt.Errorf("Gemini API returned empty response candidates")
+		return fmt.Errorf("Gemini API returned empty response candidates")
 	}
 
-	var result SummaryResult
-	if err := json.Unmarshal([]byte(response.Candidates[0].Content.Parts[0].Text), &result); err != nil {
-		return SummaryResult{}, fmt.Errorf("failed to parse summary JSON from Gemini: %w", err)
+	if err := json.Unmarshal([]byte(response.Candidates[0].Content.Parts[0].Text), result); err != nil {
+		return fmt.Errorf("failed to parse JSON from Gemini: %w", err)
 	}
 
-	return result, nil
+	return nil
 }
