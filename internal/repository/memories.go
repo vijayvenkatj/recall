@@ -36,7 +36,19 @@ func (r *MemoryRepository) Create(ctx context.Context, params CreateMemoryParams
 	})
 }
 
-func (r *MemoryRepository) List(ctx context.Context, page Page) ([]Memory, error) {
+func (r *MemoryRepository) Upsert(ctx context.Context, params CreateMemoryParams) (Memory, error) {
+	return r.queries.UpsertMemory(ctx, sqlc.UpsertMemoryParams{
+		ID:        params.ID,
+		SessionID: params.SessionID,
+		Title:     nullString(params.Title),
+		Summary:   params.Summary,
+		CreatedAt: params.CreatedAt,
+	})
+}
+
+type MemoryWithSession = sqlc.ListMemoriesRow
+
+func (r *MemoryRepository) List(ctx context.Context, page Page) ([]MemoryWithSession, error) {
 	page = normalizePage(page)
 	return r.queries.ListMemories(ctx, sqlc.ListMemoriesParams{
 		Limit:  page.Limit,
@@ -44,7 +56,7 @@ func (r *MemoryRepository) List(ctx context.Context, page Page) ([]Memory, error
 	})
 }
 
-func (r *MemoryRepository) Search(ctx context.Context, query string, limit int32) ([]Memory, error) {
+func (r *MemoryRepository) Search(ctx context.Context, query string, limit int32) ([]MemoryWithSession, error) {
 	formattedQuery := formatFTS5Query(query)
 	if formattedQuery == "" {
 		return nil, nil
@@ -58,15 +70,9 @@ func (r *MemoryRepository) Search(ctx context.Context, query string, limit int32
 		return nil, err
 	}
 
-	memories := make([]Memory, len(rows))
+	memories := make([]MemoryWithSession, len(rows))
 	for i, row := range rows {
-		memories[i] = Memory{
-			ID:        row.ID,
-			SessionID: row.SessionID,
-			Title:     row.Title,
-			Summary:   row.Summary,
-			CreatedAt: row.CreatedAt,
-		}
+		memories[i] = MemoryWithSession(row)
 	}
 	return memories, nil
 }

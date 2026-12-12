@@ -48,21 +48,20 @@ log_level: "info"
 save_sessions_limit: 10
 
 # LLM Suggestions configuration (optional)
-# Set provider to "gemini" or "ollama" to enable suggestions
+# Set provider to "gemini", "deepseek" or "ollama" to enable suggestions
+ai_index_on_sync: false
 llm_provider: ""
 llm_api_key: ""
 llm_model: ""
 llm_endpoint: ""
 `, configDir, dataDir, dataDir)
-		if err := os.WriteFile(configFilePath, []byte(defaultConfigContent), 0644); err != nil {
+		if err := os.WriteFile(configFilePath, []byte(defaultConfigContent), 0600); err != nil {
 			return fmt.Errorf("failed to write config file: %w", err)
 		}
-	}
-
-	// 2. Run Migrations
-	fmt.Println("Running database migrations...")
-	if err := app.Migrate(context.Background()); err != nil {
-		return fmt.Errorf("migration failed: %w", err)
+	} else if err != nil {
+		return err
+	} else if err := os.Chmod(configFilePath, 0600); err != nil {
+		return fmt.Errorf("failed to secure config file: %w", err)
 	}
 
 	// 3. Install Shell Hooks
@@ -129,7 +128,7 @@ func (app *App) Migrate(ctx context.Context) error {
 	}
 
 	db := app.Store.DB
-	if err := goose.Up(db, "."); err != nil {
+	if err := goose.UpContext(ctx, db, "."); err != nil {
 		return err
 	}
 

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -15,329 +15,229 @@ import (
 	"github.com/vijayvenkatj/recall/internal/repository"
 )
 
-type saveStep int
-
-const (
-	stepSelectSession saveStep = iota
-	stepReviewCommands
-	stepInputProblem
-	stepInputFix
-	stepSaving
-	stepDone
-)
-
-type saveModel struct {
-	app          *App
-	ctx          context.Context
-	sessions     []repository.Session
-	commands     []repository.Command
-	viewport     viewport.Model
-	problemInput textinput.Model
-	fixInput     textinput.Model
-	selectedIdx  int
-	step         saveStep
-	err          error
-	numCmds      int
-	width        int
-	height       int
-	llmLoading   bool
-	llmError     error
-	cancelLLM    context.CancelFunc
-	llmReqID     int
+type saveEditor struct {
+	session                    repository.Session
+	commands                   []repository.Command
+	problem, fix               textarea.Model
+	transcriptView             viewport.Model
+	height                     int
+	editingFix, review, saving bool
+	cancel                     context.CancelFunc
+	request                    string
+	message                    string
 }
 
-// llmTimeout caps how long the save wizard waits on an LLM summary before
-// falling back to saving the raw problem/fix. 30s (not less) because a local
-// Ollama cold-loads its model on the first call.
-const llmTimeout = 30 * time.Second
-
-func (m saveModel) Init() tea.Cmd {
-	return textinput.Blink
-}
-
-func (m saveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-	var cmds []tea.Cmd
-
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "ctrl+c":
-			return m, tea.Quit
-		case "q":
-			if m.step == stepSelectSession || m.step == stepReviewCommands || m.step == stepDone {
-				return m, tea.Quit
-			}
-		case "esc":
-			if m.step == stepSaving && m.llmLoading {
-				// Cancel the in-flight LLM request and go back to editing.
-				// Bumping llmReqID makes the eventual (canceled) result stale
-				// so it's ignored instead of saving.
-				if m.cancelLLM != nil {
-					m.cancelLLM()
-				}
-				m.llmReqID++
-				m.llmLoading = false
-				m.step = stepInputFix
-				m.fixInput.Focus()
-				return m, nil
-			}
-			if m.step == stepSelectSession || m.step == stepDone {
-				return m, tea.Quit
-			}
-			if m.step == stepReviewCommands {
-				m.step = stepSelectSession
-				return m, nil
-			}
-			if m.step == stepInputProblem {
-				m.step = stepReviewCommands
-				return m, nil
-			}
-			if m.step == stepInputFix {
-				m.step = stepInputProblem
-				m.problemInput.Focus()
-				return m, nil
-			}
-		}
-
-		switch m.step {
-		case stepSelectSession:
-			switch msg.String() {
-			case "up", "k":
-				if m.selectedIdx > 0 {
-					m.selectedIdx--
-				}
-			case "down", "j":
-				if m.selectedIdx < len(m.sessions)-1 {
-					m.selectedIdx++
-				}
-			case "enter":
-				m.step = stepReviewCommands
-				// Fetch commands for review - fetch more to ensure "all" are seen
-				limit := int64(m.numCmds)
-				if limit < 100 {
-					limit = 500
-				}
-				cmds, err := m.app.Store.Commands.ListBySession(m.ctx, m.sessions[m.selectedIdx].ID, repository.Page{Limit: limit})
-				if err != nil {
-					m.err = err
-					return m, nil
-				}
-				m.commands = cmds
-
-				// Initialize viewport
-				var content strings.Builder
-				for _, c := range cmds {
-					content.WriteString(fmt.Sprintf("• %s\n", c.Command))
-				}
-				m.viewport.SetContent(CommandListStyle.Render(content.String()))
-				m.viewport.YOffset = 0
-
-				m.problemInput.SetValue("")
-				m.fixInput.SetValue("")
-			}
-		case stepReviewCommands:
-			if msg.String() == "enter" {
-				m.step = stepInputProblem
-				m.problemInput.Focus()
-			} else {
-				m.viewport, cmd = m.viewport.Update(msg)
-				return m, cmd
-			}
-		case stepInputProblem:
-			if msg.String() == "enter" && m.problemInput.Value() != "" {
-				m.step = stepInputFix
-				m.fixInput.Focus()
-			} else {
-				m.problemInput, cmd = m.problemInput.Update(msg)
-				return m, cmd
-			}
-		case stepInputFix:
-			if msg.String() == "enter" && m.fixInput.Value() != "" {
-				m.step = stepSaving
-				if m.app.LLMProvider != nil {
-					m.llmLoading = true
-					m.llmError = nil
-					m.llmReqID++
-					reqID := m.llmReqID
-					ctx, cancel := context.WithTimeout(m.ctx, llmTimeout)
-					m.cancelLLM = cancel
-					return m, m.generateSummaryCmd(ctx, reqID)
-				} else {
-					return m, m.saveManualMemory
-				}
-			} else {
-				m.fixInput, cmd = m.fixInput.Update(msg)
-				return m, cmd
-			}
-		}
-
-	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-
-		h, v := lipgloss.NewStyle().Margin(1, 2).GetFrameSize()
-		m.viewport.Width = msg.Width - h
-		m.viewport.Height = msg.Height - v - 6
-
-		m.problemInput.Width = msg.Width - h - 4
-		m.fixInput.Width = msg.Width - h - 4
-
-	case llmSummaryMsg:
-		if msg.reqID != m.llmReqID {
-			// Stale result from a request the user canceled (esc). Ignore it.
-			return m, nil
-		}
-		m.llmLoading = false
-		if msg.err != nil {
-			m.llmError = msg.err
-			// Gracefully fall back to manual values if LLM generation fails
-			// (this also covers the timeout deadline being exceeded).
-			return m, m.saveManualMemory
-		} else {
-			return m, func() tea.Msg {
-				err := m.saveMemoryWithValues(msg.result.Title, msg.result.Summary)
-				return saveResultMsg{err: err}
-			}
-		}
-
-	case saveResultMsg:
-		if msg.err != nil {
-			m.err = msg.err
-			m.step = stepSelectSession
-		} else {
-			m.step = stepDone
-			return m, tea.Quit
-		}
+func newEditor(session repository.Session, commands []repository.Command, problem, fix string) *saveEditor {
+	field := func(hint, value string) textarea.Model {
+		t := textarea.New()
+		t.CharLimit = 1000
+		t.ShowLineNumbers = false
+		t.Prompt = "│ "
+		t.Placeholder = hint
+		t.SetValue(value)
+		t.FocusedStyle.CursorLine = lipgloss.NewStyle()
+		return t
 	}
-
-	return m, tea.Batch(cmds...)
+	return &saveEditor{
+		session:        session,
+		commands:       commands,
+		problem:        field("What went wrong?", problem),
+		fix:            field("What resolved it?", fix),
+		transcriptView: viewport.New(0, 0),
+	}
 }
 
-type saveResultMsg struct{ err error }
-
-type llmSummaryMsg struct {
-	result llm.SummaryResult
-	err    error
-	reqID  int
+func (e *saveEditor) resize(w, h int) {
+	e.height = h
+	e.problem.SetWidth(w)
+	e.fix.SetWidth(w)
+	fieldHeight := max(1, min(4, (h-9)/2))
+	e.problem.SetHeight(fieldHeight)
+	e.fix.SetHeight(fieldHeight)
+	e.transcriptView.Width = w
+	e.transcriptView.Height = max(1, h-5)
+	e.transcriptView.SetContent(transcript(e.commands, w))
 }
 
-func (m saveModel) generateSummaryCmd(ctx context.Context, reqID int) tea.Cmd {
+func (e *saveEditor) view() string {
+	heading := TitleStyle.Render("Save memory") + " · " + repoName(e.session)
+	count := commandCount(len(e.commands), e.session.CommandCount)
+	if e.review {
+		return heading + "\n" + SubtleStyle.Render(count) + "\n\n" + e.transcriptView.View() + "\n" + SubtleStyle.Render("↑↓ scroll   Esc return to notes")
+	}
+	if e.saving {
+		status := "Saving memory…"
+		if e.cancel != nil {
+			status = "Summarizing notes…   Esc cancel and edit"
+		}
+		return heading + "\n\n" + status
+	}
+	contextLine := SubtleStyle.Render(count + " · Ctrl+T review")
+	if e.height >= 21 {
+		preview := transcript(e.commands[:min(3, len(e.commands))], e.transcriptView.Width)
+		lines := strings.Split(preview, "\n")
+		contextLine += "\n" + strings.Join(lines[max(0, len(lines)-3):], "\n")
+	}
+	problem, fix := "Problem", "Fix"
+	if e.editingFix {
+		fix = SelectedStyle.Render("› Fix")
+	} else {
+		problem = SelectedStyle.Render("› Problem")
+	}
+	footer := "Tab switch field   Ctrl+S save   Esc back"
+	if e.message != "" {
+		footer = e.message + "\n" + footer
+	}
+	return heading + "\n" + contextLine + "\n\n" + problem + "\n" + e.problem.View() + "\n" + fix + "\n" + e.fix.View() + "\n" + SubtleStyle.Render(footer)
+}
+
+type summaryMsg struct {
+	request string
+	result  llm.SummaryResult
+	err     error
+}
+type savedMsg struct {
+	title    string
+	fallback bool
+	err      error
+}
+
+func (m *browser) persist(title, summary string, fallback bool) tea.Cmd {
+	sessionID := m.editor.session.ID
 	return func() tea.Msg {
-		if m.app.LLMProvider == nil {
+		_, err := m.app.Store.Memories.Upsert(m.ctx, repository.CreateMemoryParams{ID: uuid.NewString(), SessionID: sessionID, Title: &title, Summary: summary, CreatedAt: time.Now().UnixMilli()})
+		return savedMsg{title, fallback, err}
+	}
+}
+
+func (m *browser) manualSave(fallback bool) tea.Cmd {
+	problem := strings.TrimSpace(m.editor.problem.Value())
+	fix := strings.TrimSpace(m.editor.fix.Value())
+	title, _, _ := strings.Cut(problem, "\n")
+	return m.persist(title, "Problem:\n"+problem+"\n\nFix:\n"+fix, fallback)
+}
+
+func (m *browser) startSave() tea.Cmd {
+	e := m.editor
+	problem, fix := strings.TrimSpace(e.problem.Value()), strings.TrimSpace(e.fix.Value())
+	if problem == "" || fix == "" {
+		e.message = "Fill in both fields to save."
+		return nil
+	}
+	e.saving = true
+	e.message = ""
+	if m.app.LLMProvider == nil {
+		return m.manualSave(false)
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+	id := uuid.NewString()
+	e.request = id
+	e.cancel = cancel
+	return func() tea.Msg {
+		defer cancel()
+		commands := make([]string, len(e.commands))
+		for i, c := range e.commands {
+			commands[len(commands)-1-i] = c.Command
+		}
+		result, err := m.app.LLMProvider.GenerateSummary(ctx, e.session.Repo, commands, problem, fix)
+		return summaryMsg{id, result, err}
+	}
+}
+
+func (m *browser) updateEditor(msg tea.Msg) tea.Cmd {
+	e := m.editor
+	switch msg := msg.(type) {
+	case summaryMsg:
+		if e.request != msg.request {
 			return nil
 		}
-
-		var cmdList []string
-		for _, c := range m.commands {
-			cmdList = append(cmdList, c.Command)
+		e.cancel = nil
+		e.request = ""
+		if msg.err != nil {
+			return m.manualSave(true)
 		}
-
-		result, err := m.app.LLMProvider.GenerateSummary(ctx, m.sessions[m.selectedIdx].Repo, cmdList, m.problemInput.Value(), m.fixInput.Value())
-		return llmSummaryMsg{
-			result: result,
-			err:    err,
-			reqID:  reqID,
+		return m.persist(msg.result.Title, msg.result.Summary, false)
+	case savedMsg:
+		if msg.err != nil {
+			e.saving = false
+			e.message = "Save failed: " + msg.err.Error()
+			return nil
 		}
-	}
-}
-
-func (m saveModel) saveManualMemory() tea.Msg {
-	summary := fmt.Sprintf("Problem:\n%s\n\nFix:\n%s", m.problemInput.Value(), m.fixInput.Value())
-	title := fmt.Sprintf("Memory for %s", m.sessions[m.selectedIdx].Repo)
-	err := m.saveMemoryWithValues(title, summary)
-	return saveResultMsg{err: err}
-}
-
-func (m saveModel) saveMemoryWithValues(title string, summary string) error {
-	_, err := m.app.Store.Memories.Create(m.ctx, repository.CreateMemoryParams{
-		ID:        uuid.NewString(),
-		SessionID: m.sessions[m.selectedIdx].ID,
-		Title:     &title,
-		Summary:   summary,
-		CreatedAt: time.Now().UnixMilli(),
-	})
-	return err
-}
-
-func (m saveModel) View() string {
-	if m.err != nil {
-		return fmt.Sprintf("Error: %v\nPress q to quit", m.err)
-	}
-
-	var s strings.Builder
-	s.WriteString(TitleStyle.Render(" SAVE MEMORY "))
-	s.WriteString("\n\n")
-
-	switch m.step {
-	case stepSelectSession:
-		s.WriteString("Select a session:\n\n")
-		for i, sess := range m.sessions {
-			cursor := " "
-			style := lipgloss.NewStyle()
-			if i == m.selectedIdx {
-				cursor = ">"
-				style = SelectedStyle
+		m.notice = fmt.Sprintf("Saved memory %q.", msg.title)
+		if msg.fallback {
+			m.notice = "Saved your notes. Automatic summary was unavailable."
+		}
+		m.editor = nil
+		m.draftSession = ""
+		if m.pickLimit > 0 {
+			return tea.Quit
+		}
+		return nil
+	case tea.KeyMsg:
+		key := msg.String()
+		if key == "ctrl+c" {
+			if e.cancel != nil {
+				e.cancel()
 			}
-			date := time.UnixMilli(sess.StartTs).Format("2006-01-02 15:04:05")
-			s.WriteString(fmt.Sprintf("%s %s %s (%d cmds)\n", style.Render(cursor), style.Render(sess.Repo), SubtleStyle.Render(date), sess.CommandCount))
+			return tea.Quit
 		}
-		s.WriteString(SubtleStyle.Render("\n ↑/↓: navigate • enter: select • esc/q: quit"))
-	case stepReviewCommands:
-		s.WriteString(fmt.Sprintf("Reviewing commands for %s (↑/↓ to scroll):\n\n", m.sessions[m.selectedIdx].Repo))
-		s.WriteString(m.viewport.View())
-		s.WriteString(SubtleStyle.Render("\n\n enter: continue • esc: back • q: quit"))
-	case stepInputProblem:
-		s.WriteString("What was the problem about?\n\n")
-		s.WriteString(m.problemInput.View())
-		s.WriteString(SubtleStyle.Render("\n\n enter: next • esc: back"))
-	case stepInputFix:
-		s.WriteString("What did you do to fix this?\n\n")
-		s.WriteString(m.fixInput.View())
-		s.WriteString(SubtleStyle.Render("\n\n enter: save memory • esc: back"))
-	case stepSaving:
-		if m.llmLoading {
-			s.WriteString(SubtleStyle.Render("🤖 [LLM: Summarizing session commands, problem statement, and fix...]") + "\n")
-			s.WriteString(SubtleStyle.Render(" esc: cancel & edit") + "\n\n")
-		} else {
-			s.WriteString("Saving memory...")
+		if e.saving {
+			if key == "esc" && e.cancel != nil {
+				e.cancel()
+				e.cancel = nil
+				e.saving = false
+				e.request = ""
+			}
+			return nil
 		}
-	case stepDone:
-		s.WriteString("Done! Memory saved successfully.")
+		if e.review && (key == "esc" || key == "ctrl+t") {
+			e.review = false
+			return nil
+		}
+		if !e.review {
+			switch key {
+			case "esc":
+				m.problem, m.fix = e.problem.Value(), e.fix.Value()
+				m.editor = nil
+				return nil
+			case "ctrl+t":
+				e.review = true
+				return nil
+			case "ctrl+s":
+				return m.startSave()
+			case "tab", "shift+tab":
+				e.editingFix = !e.editingFix
+				if e.editingFix {
+					e.problem.Blur()
+					return e.fix.Focus()
+				}
+				e.fix.Blur()
+				return e.problem.Focus()
+			}
+		}
 	}
-
-	return lipgloss.NewStyle().Margin(1, 2).Render(s.String())
+	var cmd tea.Cmd
+	if e.review {
+		e.transcriptView, cmd = e.transcriptView.Update(msg)
+	} else if e.editingFix {
+		e.fix, cmd = e.fix.Update(msg)
+	} else {
+		e.problem, cmd = e.problem.Update(msg)
+	}
+	return cmd
 }
 
-func (app *App) SaveMemory(ctx context.Context, numSessions int, numCommands int) error {
+func (app *App) SaveMemory(ctx context.Context, numSessions, numCommands int) error {
 	sessions, err := app.Store.Sessions.ListRecent(ctx, repository.Page{Limit: int64(numSessions)})
 	if err != nil {
 		return err
 	}
-
 	if len(sessions) == 0 {
-		fmt.Println("No recent sessions found.")
+		fmt.Println("No recent sessions to save.")
 		return nil
 	}
-
-	pi := textinput.New()
-	pi.Placeholder = "Describe the problem..."
-	pi.CharLimit = 1000
-
-	fi := textinput.New()
-	fi.Placeholder = "Describe the fix..."
-	fi.CharLimit = 1000
-
-	m := saveModel{
-		app:          app,
-		ctx:          ctx,
-		sessions:     sessions,
-		numCmds:      numCommands,
-		problemInput: pi,
-		fixInput:     fi,
+	if numCommands <= 0 {
+		numCommands = 10
 	}
-
-	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err = p.Run()
-	return err
+	return app.browse(ctx, "Choose a session to save", sessionItems(sessions), numCommands)
 }

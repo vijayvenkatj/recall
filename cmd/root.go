@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"database/sql"
 	"os"
 	"strings"
@@ -14,6 +13,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+var ask bool
+
+func init() {
+	rootCmd.Flags().BoolVar(&ask, "ask", false, "Expand a question with the configured LLM before searching locally")
+}
+
 var application *app.App
 
 // version is overridden at release time via -ldflags "-X ...cmd.version=...".
@@ -25,7 +30,7 @@ var rootCmd = &cobra.Command{
 	Short:   "Recall CLI - Search and manage your terminal memories",
 	Long: `Recall is a CLI tool to capture terminal sessions and search through them using FTS5.
 To search your memories, simply provide a query as an argument:
-  recall "my search term"`,
+  recall "how did I check disk space?"`,
 
 	// Allow unknown commands to be treated as search queries
 	FParseErrWhitelist: cobra.FParseErrWhitelist{
@@ -34,7 +39,7 @@ To search your memories, simply provide a query as an argument:
 	Args: cobra.ArbitraryArgs,
 
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return application.Search(context.Background(), strings.Join(args, " "))
+		return application.Search(cmd.Context(), strings.Join(args, " "), ask)
 	},
 
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -52,15 +57,31 @@ To search your memories, simply provide a query as an argument:
 			return err
 		}
 
+		db.SetMaxOpenConns(1)
+		if err := db.PingContext(cmd.Context()); err != nil {
+			db.Close()
+			return err
+		}
+
 		store := repository.New(db)
-		application = app.New(config, *store)
+		candidate := app.New(config, *store)
+		if err := candidate.Migrate(cmd.Context()); err != nil {
+			db.Close()
+			return err
+		}
+		application = candidate
 
 		return nil
 	},
 }
 
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
+	err := rootCmd.Execute()
+	if application != nil {
+		application.Store.DB.Close()
+		application = nil
+	}
+	if err != nil {
 		os.Exit(1)
 	}
 }

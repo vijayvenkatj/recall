@@ -103,9 +103,9 @@ func (q *Queries) GetMemoryBySession(ctx context.Context, sessionID string) (Mem
 }
 
 const listMemories = `-- name: ListMemories :many
-SELECT id, session_id, title, summary, created_at
-FROM memories
-ORDER BY created_at DESC
+SELECT memories.id, memories.session_id, memories.title, memories.summary, memories.created_at, sessions.id, sessions.repo, sessions.start_ts, sessions.end_ts, sessions.command_count, sessions.created_at, sessions.updated_at
+FROM memories JOIN sessions ON sessions.id = memories.session_id
+ORDER BY memories.created_at DESC
 LIMIT ? OFFSET ?
 `
 
@@ -114,21 +114,33 @@ type ListMemoriesParams struct {
 	Offset int64
 }
 
-func (q *Queries) ListMemories(ctx context.Context, arg ListMemoriesParams) ([]Memory, error) {
+type ListMemoriesRow struct {
+	Memory  Memory
+	Session Session
+}
+
+func (q *Queries) ListMemories(ctx context.Context, arg ListMemoriesParams) ([]ListMemoriesRow, error) {
 	rows, err := q.db.QueryContext(ctx, listMemories, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Memory
+	var items []ListMemoriesRow
 	for rows.Next() {
-		var i Memory
+		var i ListMemoriesRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.SessionID,
-			&i.Title,
-			&i.Summary,
-			&i.CreatedAt,
+			&i.Memory.ID,
+			&i.Memory.SessionID,
+			&i.Memory.Title,
+			&i.Memory.Summary,
+			&i.Memory.CreatedAt,
+			&i.Session.ID,
+			&i.Session.Repo,
+			&i.Session.StartTs,
+			&i.Session.EndTs,
+			&i.Session.CommandCount,
+			&i.Session.CreatedAt,
+			&i.Session.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -144,40 +156,26 @@ func (q *Queries) ListMemories(ctx context.Context, arg ListMemoriesParams) ([]M
 }
 
 const searchMemories = `-- name: SearchMemories :many
-SELECT memories.id, memories.session_id, memories.title, memories.summary, memories.created_at, bm25(memories_fts) AS score
+SELECT memories.id, memories.session_id, memories.title, memories.summary, memories.created_at, sessions.id, sessions.repo, sessions.start_ts, sessions.end_ts, sessions.command_count, sessions.created_at, sessions.updated_at
 FROM memories
-JOIN memories_fts ON memories.rowid = memories_fts.rowid
-WHERE memories_fts.title MATCH ?2
-UNION
-SELECT memories.id, memories.session_id, memories.title, memories.summary, memories.created_at, bm25(memories_fts) AS score
-FROM memories
-JOIN memories_fts ON memories.rowid = memories_fts.rowid
-WHERE memories_fts.summary MATCH ?2
-UNION
-SELECT memories.id, memories.session_id, memories.title, memories.summary, memories.created_at, bm25(memories_fts) AS score
-FROM memories
-JOIN memories_fts ON memories.rowid = memories_fts.rowid
-WHERE memories_fts.commands MATCH ?2
-ORDER BY score
-LIMIT ?1
+JOIN sessions ON sessions.id = memories.session_id
+JOIN memories_fts(?1) ON memories.rowid = memories_fts.rowid
+ORDER BY bm25(memories_fts, 5, 2, 1)
+LIMIT ?2
 `
 
 type SearchMemoriesParams struct {
+	Query    interface{}
 	LimitVal int64
-	Query    string
 }
 
 type SearchMemoriesRow struct {
-	ID        string
-	SessionID string
-	Title     sql.NullString
-	Summary   string
-	CreatedAt int64
-	Score     float64
+	Memory  Memory
+	Session Session
 }
 
 func (q *Queries) SearchMemories(ctx context.Context, arg SearchMemoriesParams) ([]SearchMemoriesRow, error) {
-	rows, err := q.db.QueryContext(ctx, searchMemories, arg.LimitVal, arg.Query)
+	rows, err := q.db.QueryContext(ctx, searchMemories, arg.Query, arg.LimitVal)
 	if err != nil {
 		return nil, err
 	}
@@ -186,12 +184,18 @@ func (q *Queries) SearchMemories(ctx context.Context, arg SearchMemoriesParams) 
 	for rows.Next() {
 		var i SearchMemoriesRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.SessionID,
-			&i.Title,
-			&i.Summary,
-			&i.CreatedAt,
-			&i.Score,
+			&i.Memory.ID,
+			&i.Memory.SessionID,
+			&i.Memory.Title,
+			&i.Memory.Summary,
+			&i.Memory.CreatedAt,
+			&i.Session.ID,
+			&i.Session.Repo,
+			&i.Session.StartTs,
+			&i.Session.EndTs,
+			&i.Session.CommandCount,
+			&i.Session.CreatedAt,
+			&i.Session.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -223,6 +227,40 @@ type UpdateMemoryParams struct {
 
 func (q *Queries) UpdateMemory(ctx context.Context, arg UpdateMemoryParams) (Memory, error) {
 	row := q.db.QueryRowContext(ctx, updateMemory, arg.Title, arg.Summary, arg.ID)
+	var i Memory
+	err := row.Scan(
+		&i.ID,
+		&i.SessionID,
+		&i.Title,
+		&i.Summary,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const upsertMemory = `-- name: UpsertMemory :one
+INSERT INTO memories (id, session_id, title, summary, created_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, summary = excluded.summary
+RETURNING id, session_id, title, summary, created_at
+`
+
+type UpsertMemoryParams struct {
+	ID        string
+	SessionID string
+	Title     sql.NullString
+	Summary   string
+	CreatedAt int64
+}
+
+func (q *Queries) UpsertMemory(ctx context.Context, arg UpsertMemoryParams) (Memory, error) {
+	row := q.db.QueryRowContext(ctx, upsertMemory,
+		arg.ID,
+		arg.SessionID,
+		arg.Title,
+		arg.Summary,
+		arg.CreatedAt,
+	)
 	var i Memory
 	err := row.Scan(
 		&i.ID,
