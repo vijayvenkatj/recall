@@ -8,6 +8,7 @@ var syncCmd = &cobra.Command{
 	Use:   "sync",
 	Short: "Sync command history into the database",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		cmd.SilenceUsage = true
 		ctx := cmd.Context()
 		if err := application.Sync(ctx); err != nil {
 			return err

@@ -3,9 +3,12 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
+
+var ErrInvalidCompletion = errors.New("invalid model response")
 
 func describeCommands(ctx context.Context, commands []string, generate func(context.Context, string, any) error) ([]string, error) {
 	type entry struct {
@@ -35,29 +38,29 @@ Commands:
 		return nil, err
 	}
 	if len(result.Items) != len(commands) {
-		return nil, fmt.Errorf("provider described %d of %d commands", len(result.Items), len(commands))
+		return nil, fmt.Errorf("%w: provider described %d of %d commands", ErrInvalidCompletion, len(result.Items), len(commands))
 	}
 	descriptions := make([]string, len(commands))
 	for _, item := range result.Items {
 		idx := item.ID - 1
 		if idx < 0 || idx >= len(commands) || descriptions[idx] != "" {
-			return nil, fmt.Errorf("invalid command id in provider response")
+			return nil, fmt.Errorf("%w: invalid command id in provider response", ErrInvalidCompletion)
 		}
 		sentence := strings.TrimSpace(item.Description)
 		if sentence == "" || len(item.Phrases) != 2 {
-			return nil, fmt.Errorf("incomplete description for command %d", item.ID)
+			return nil, fmt.Errorf("%w: incomplete description for command %d", ErrInvalidCompletion, item.ID)
 		}
 		parts := []string{sentence}
 		for _, phrase := range item.Phrases {
 			phrase = strings.TrimSpace(phrase)
 			if phrase == "" {
-				return nil, fmt.Errorf("empty search phrase for command %d", item.ID)
+				return nil, fmt.Errorf("%w: empty search phrase for command %d", ErrInvalidCompletion, item.ID)
 			}
 			parts = append(parts, phrase)
 		}
 		description := strings.Join(parts, "\n")
 		if len(description) > 2048 {
-			return nil, fmt.Errorf("description too long for command %d", item.ID)
+			return nil, fmt.Errorf("%w: description too long for command %d", ErrInvalidCompletion, item.ID)
 		}
 		descriptions[idx] = description
 	}

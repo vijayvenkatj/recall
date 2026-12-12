@@ -97,13 +97,13 @@ func (p *DeepSeekProvider) generateJSON(ctx context.Context, prompt string, resu
 	}
 
 	if len(response.Choices) == 0 || strings.TrimSpace(response.Choices[0].Message.Content) == "" {
-		return fmt.Errorf("DeepSeek returned an empty completion")
+		return fmt.Errorf("%w: DeepSeek returned an empty completion", ErrInvalidCompletion)
 	}
 	if response.Choices[0].FinishReason == "length" {
-		return fmt.Errorf("DeepSeek response exceeded the output limit")
+		return fmt.Errorf("%w: DeepSeek response exceeded the output limit", ErrInvalidCompletion)
 	}
 	if err := json.Unmarshal([]byte(response.Choices[0].Message.Content), result); err != nil {
-		return fmt.Errorf("failed to parse JSON from DeepSeek: %w", err)
+		return fmt.Errorf("%w: failed to parse DeepSeek JSON: %w", ErrInvalidCompletion, err)
 	}
 
 	return nil
