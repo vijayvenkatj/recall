@@ -106,3 +106,11 @@ func createCommandParams(params CreateCommandParams) sqlc.CreateCommandParams {
 		CreatedAt: params.CreatedAt,
 	}
 }
+
+func (r *CommandRepository) CommandsToDescribe(ctx context.Context, after string, limit int64) ([]string, error) {
+	return r.queries.CommandsToDescribe(ctx, sqlc.CommandsToDescribeParams{AfterCommand: after, BatchSize: limit})
+}
+
+func (r *CommandRepository) SaveDescription(ctx context.Context, command, description string) error {
+	return r.queries.SaveCommandDescription(ctx, sqlc.SaveCommandDescriptionParams{Command: command, Description: description})
+}

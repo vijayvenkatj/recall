@@ -56,3 +56,15 @@ LIMIT ? OFFSET ?;
 -- name: DeleteCommand :exec
 DELETE FROM commands
 WHERE id = ?;
+
+-- name: CommandsToDescribe :many
+SELECT DISTINCT c.command
+FROM commands c
+WHERE c.command > sqlc.arg(after_command)
+  AND NOT EXISTS (SELECT 1 FROM command_descriptions d WHERE d.command = c.command)
+ORDER BY c.command
+LIMIT sqlc.arg(batch_size);
+
+-- name: SaveCommandDescription :exec
+INSERT INTO command_descriptions(command, description) VALUES (?, ?)
+ON CONFLICT(command) DO NOTHING;

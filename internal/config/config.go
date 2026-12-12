@@ -10,6 +10,7 @@ import (
 )
 
 type Config struct {
+	AIIndexOnSync     bool   `mapstructure:"ai_index_on_sync"`
 	DBDriver          string `mapstructure:"db_driver"`
 	DBString          string `mapstructure:"db_string"`
 	LogLevel          string `mapstructure:"log_level"`
@@ -41,6 +42,7 @@ func LoadConfig() (Config, error) {
 	_ = viper.BindEnv("db_string", "DB_STRING")
 	_ = viper.BindEnv("log_level", "LOG_LEVEL")
 	_ = viper.BindEnv("event_log_path", "EVENT_LOG_PATH")
+	_ = viper.BindEnv("ai_index_on_sync", "AI_INDEX_ON_SYNC")
 	_ = viper.BindEnv("llm_provider", "LLM_PROVIDER")
 	_ = viper.BindEnv("llm_api_key", "LLM_API_KEY")
 	_ = viper.BindEnv("llm_model", "LLM_MODEL")

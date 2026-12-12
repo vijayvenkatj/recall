@@ -19,6 +19,11 @@ type Command struct {
 	CreatedAt int64
 }
 
+type CommandDescription struct {
+	Command     string
+	Description string
+}
+
 type MemoriesFt struct {
 	Title    string
 	Summary  string
@@ -36,6 +41,15 @@ type Memory struct {
 type Metadata struct {
 	Key   string
 	Value string
+}
+
+type SearchDocument struct {
+	Title     string
+	Body      string
+	Repo      string
+	SessionID string
+	EventTs   string
+	ExitCode  string
 }
 
 type Session struct {

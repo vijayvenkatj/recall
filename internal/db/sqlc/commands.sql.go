@@ -10,6 +10,43 @@ import (
 	"database/sql"
 )
 
+const commandsToDescribe = `-- name: CommandsToDescribe :many
+SELECT DISTINCT c.command
+FROM commands c
+WHERE c.command > ?1
+  AND NOT EXISTS (SELECT 1 FROM command_descriptions d WHERE d.command = c.command)
+ORDER BY c.command
+LIMIT ?2
+`
+
+type CommandsToDescribeParams struct {
+	AfterCommand string
+	BatchSize    int64
+}
+
+func (q *Queries) CommandsToDescribe(ctx context.Context, arg CommandsToDescribeParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, commandsToDescribe, arg.AfterCommand, arg.BatchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var command string
+		if err := rows.Scan(&command); err != nil {
+			return nil, err
+		}
+		items = append(items, command)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createCommand = `-- name: CreateCommand :one
 INSERT INTO commands (
     id,
@@ -288,4 +325,19 @@ func (q *Queries) ListRecentCommands(ctx context.Context, arg ListRecentCommands
 		return nil, err
 	}
 	return items, nil
+}
+
+const saveCommandDescription = `-- name: SaveCommandDescription :exec
+INSERT INTO command_descriptions(command, description) VALUES (?, ?)
+ON CONFLICT(command) DO NOTHING
+`
+
+type SaveCommandDescriptionParams struct {
+	Command     string
+	Description string
+}
+
+func (q *Queries) SaveCommandDescription(ctx context.Context, arg SaveCommandDescriptionParams) error {
+	_, err := q.db.ExecContext(ctx, saveCommandDescription, arg.Command, arg.Description)
+	return err
 }
